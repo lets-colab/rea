@@ -1,0 +1,79 @@
+name: REA Linux synthetic acceptance
+on:
+  push:
+    branches: [drx-rea-linux-acceptance-20261211]
+    paths:
+      - '.github/workflows/rea-linux-acceptance.yml'
+permissions: {}
+jobs:
+  native-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Verify official pinned runtime and packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rea-acceptance"
+          mkdir -p "$work"
+          cd "$work"
+          test "$(uname -m)" = x86_64
+          curl -fsSL --retry 2 --max-time 180 -o node.tar.xz https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz
+          echo "6c172a9ab6718f7b801fb5a7bd486af2ee5e32758086a04b84fcce2aa77095e6  node.tar.xz" | sha256sum -c -
+          tar -xf node.tar.xz
+          echo "$work/node-v24.22.1-linux-x64/bin" >> "$GITHUB_PATH"
+          export PATH="$work/node-v24.22.1-linux-x64/bin:$PATH"
+          test "$(node --version)" = v24.22.1
+          curl -fsSL --retry 2 --max-time 180 -o rea-agents.tgz https://registry.npmjs.org/rea-agents/-/rea-agents-6.8.0.tgz
+          node -e 'const c=require("crypto"),f=require("fs");if("sha512-"+c.createHash("sha512").update(f.readFileSync("rea-agents.tgz")).digest("base64")!=="sha512-9QDeRnGqEDzABZyr04eLnBXBv/c6I9/TWu/6M0MD4pEfkySI/BIgwTODIbAReX3C1x6hjw9+Jlx4A2yUSPZ9ww==")process.exit(1)'
+          npm install --prefix "$work/rea" --no-audit --no-fund --ignore-scripts --engine-strict "$work/rea-agents.tgz"
+          test "$("$work/rea/node_modules/.bin/rea" --version)" = 6.8.0
+          echo "$work/rea/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "REA_VERSION=6.8.0 NODE_VERSION=$(node --version)"
+      - name: Prepare verified Ghidra provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rea-acceptance"
+          cd "$work"
+          test -x "$JAVA_HOME_21_X64/bin/java"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          "$JAVA_HOME_21_X64/bin/java" -version
+          curl -fsSL --retry 2 --max-time 360 -o ghidra.zip https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.2_build/ghidra_12.1.2_PUBLIC_20260605.zip
+          echo "b62e81a0390618466c019c60d8c2f796ced2509c4c1aea4a37644a77272cf99d  ghidra.zip" | sha256sum -c -
+          unzip -q ghidra.zip
+          test -x "$work/ghidra_12.1.2_PUBLIC/support/analyzeHeadless"
+          echo "GHIDRA_INSTALL_DIR=$work/ghidra_12.1.2_PUBLIC" >> "$GITHUB_ENV"
+      - name: Compile and decompile a synthetic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rea-acceptance"
+          cat > fixture.c <<'C'
+          __attribute__((noinline)) int fixture_add(int value) { return value + 7; }
+          int main(void) { return fixture_add(0) == 7 ? 0 : 1; }
+          C
+          gcc -O0 -g -fno-inline -o fixture fixture.c
+          ./fixture
+          sha256sum fixture
+          rea decompile "$PWD/fixture" --procedure fixture_add --provider ghidra --format json > decompile.json
+          python3 - <<'PY'
+          import json, re, hashlib
+          from pathlib import Path
+          def validate(d, sha):
+              assert isinstance(d, dict), "result must be a JSON object"
+              assert re.fullmatch(r"ev_[0-9a-f]{64}", d.get("evidence_id","")), "missing real evidence ID"
+              assert d.get("subject",{}).get("digest",{}).get("sha256")==sha, "artifact digest mismatch"
+              assert "ghidra" in json.dumps(d.get("provider",{})).lower(), "provider not Ghidra"
+              code = json.dumps([d.get("normalized_result"), d.get("raw_result")])
+              assert re.search(r"return[^;]{0,200}\+\s*(?:0x0*7|7)\b", code), "expected addition absent from decompiled result"
+          sha=hashlib.sha256(Path("fixture").read_bytes()).hexdigest()
+          # Negative controls: missing evidence and invalid pseudocode must fail.
+          for bad in ({}, {"evidence_id":"ev_"+"a"*64,"subject":{"digest":{"sha256":sha}},"provider":{"id":"ghidra"},"normalized_result":"return x + 9;"}):
+              try: validate(bad,sha)
+              except AssertionError: pass
+              else: raise RuntimeError("negative control was accepted")
+          d=json.loads(Path("decompile.json").read_text())
+          validate(d,sha)
+          print("REA_NATIVE_ACCEPTANCE_PASS",json.dumps({"evidence_id":d["evidence_id"],"artifact_sha256":sha,"provider":d["provider"],"evidence_sha256":hashlib.sha256(Path("decompile.json").read_bytes()).hexdigest(),"negative_controls":2}))
+          PY
