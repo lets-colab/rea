@@ -77,3 +77,4 @@ jobs:
           validate(d,sha)
           print("REA_NATIVE_ACCEPTANCE_PASS",json.dumps({"evidence_id":d["evidence_id"],"artifact_sha256":sha,"provider":d["provider"],"evidence_sha256":hashlib.sha256(Path("decompile.json").read_bytes()).hexdigest(),"negative_controls":2}))
           PY
+# Re-trigger the approved isolated synthetic acceptance after confirming Actions is enabled.
